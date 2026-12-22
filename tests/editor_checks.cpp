@@ -270,6 +270,102 @@ int main() {
         SetWindowPos(window, nullptr, 0, 0, 760, 440, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         std::cout << "PASS: wrap caret affinity, navigation, toggle, resize\n";
 
+        // Scrolled away from the caret, a resize or a trip to the taskbar keeps the reading place.
+        std::wstring article;
+        for (int line = 0; line < 200; ++line) article += L"The quick brown fox jumps over the lazy dog, again and again, until the line wraps.\n";
+        LoadText(article);
+        UpdateViewport(window, false, 101);
+        const std::size_t readingOffset = topRowOffset;
+        const std::size_t readingRow = firstVisibleRow;
+        const auto requireReadingPlace = [&](const char* message) {
+            const TextLayout current = CreateTextLayout(dc);
+            Require(current.lines[firstVisibleRow].start <= readingOffset &&
+                readingOffset < current.lines[firstVisibleRow + 1].start, message);
+        };
+        for (int width = 750; width >= 400; width -= 10) {
+            SetWindowPos(window, nullptr, 0, 0, width, 440, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+            requireReadingPlace("Resize must not jump to an offscreen caret or creep");
+        }
+        SetWindowPos(window, nullptr, 0, 0, 760, 440, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Require(firstVisibleRow == readingRow, "Returning to the first width returns to the first view");
+        WindowProcedure(window, WM_SIZE, SIZE_MINIMIZED, 0);
+        Require(firstVisibleRow == readingRow && topRowOffset == readingOffset,
+            "Minimizing leaves the view alone");
+        LoadText(article, article.size());
+        UpdateViewport(window, true);
+        SetWindowPos(window, nullptr, 0, 0, 420, 440, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        Require(caretInView, "Resize keeps a visible caret visible");
+        SetWindowPos(window, nullptr, 0, 0, 760, 440, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        std::cout << "PASS: resize and minimize keep the reading place\n";
+
+        // Saving and opening through the real file routines, in a scratch folder.
+        wchar_t scratchRoot[MAX_PATH + 1]{};
+        Require(GetTempPathW(MAX_PATH + 1, scratchRoot) != 0, "Find the temporary folder");
+        const std::wstring scratch = std::wstring(scratchRoot) + L"octavo-checks-" +
+            std::to_wstring(GetCurrentProcessId());
+        Require(CreateDirectoryW(scratch.c_str(), nullptr) != 0, "Create a scratch folder");
+        const std::wstring realFile = scratch + L"\\real.txt";
+        const std::wstring linkFile = scratch + L"\\link.txt";
+        const std::wstring logFile = scratch + L"\\busy.log";
+        std::string fileFailure;
+        bool linkChecked = false;
+        try {
+            const std::wstring sample = L"caf\x00E9 \xD83D\xDE00\n\tsecond\n";
+            std::wstring loaded;
+            DWORD error = ERROR_SUCCESS;
+            LoadText(sample);
+            Require(WriteDocumentToPath(realFile, error), "Save a document");
+            Require(ReadDocumentFromPath(realFile, loaded, error) && loaded == sample, "Saved text reads back");
+
+            // A pasted half of an emoji used to make every later save fail with error 1113.
+            const wchar_t broken[] = {L'a', wchar_t(0xD83D), L'b', wchar_t(0xDE00), L'c', wchar_t(0xD83D), 0};
+            Require(ReplaceUnpairedSurrogates(broken) == L"a\xFFFD" L"b\xFFFD" L"c\xFFFD", "Half pairs are replaced");
+            Require(ReplaceUnpairedSurrogates(sample) == sample, "Whole pairs are kept");
+            LoadText(L"kept " + CleanPastedText(broken));
+            Require(WriteDocumentToPath(realFile, error), "A document with pasted half pairs still saves");
+            Require(ReadDocumentFromPath(realFile, loaded, error) && loaded == textBuffer, "Pasted text reads back");
+
+            // Another program holding a log open for writing must not stop it from being read.
+            HANDLE log = CreateFileW(logFile.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW,
+                FILE_ATTRIBUTE_NORMAL, nullptr);
+            Require(log != INVALID_HANDLE_VALUE, "Create a busy log");
+            DWORD count = 0;
+            WriteFile(log, "line\r\n", 6, &count, nullptr);
+            const bool readBusy = ReadDocumentFromPath(logFile, loaded, error);
+            CloseHandle(log);
+            Require(readBusy && loaded == L"line\n", "Open a log that is still being written");
+
+            // Making a link needs Developer Mode or an elevated prompt; without them this part is skipped.
+            constexpr DWORD kAllowUnprivileged = 0x2;
+            if (CreateSymbolicLinkW(linkFile.c_str(), realFile.c_str(), kAllowUnprivileged) &&
+                GetFileAttributesW(linkFile.c_str()) != INVALID_FILE_ATTRIBUTES) {
+                linkChecked = true;
+                LoadText(L"through the link");
+                Require(WriteDocumentToPath(linkFile, error), "Save through a link");
+                Require((GetFileAttributesW(linkFile.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT) != 0,
+                    "Saving keeps the link");
+                Require(ReadDocumentFromPath(realFile, loaded, error) && loaded == textBuffer,
+                    "Saving through a link updates the file it points at");
+            }
+        } catch (const std::exception& failure) {
+            fileFailure = failure.what();
+        }
+        DeleteFileW(linkFile.c_str());
+        DeleteFileW(realFile.c_str());
+        DeleteFileW(logFile.c_str());
+        const bool leftoverFree = RemoveDirectoryW(scratch.c_str()) != FALSE;
+        Require(fileFailure.empty(), fileFailure.c_str());
+        Require(leftoverFree, "Saving leaves no temporary files behind");
+        std::cout << "PASS: save and open, half pairs, busy log" << (linkChecked ? ", link" : " (link skipped)") << "\n";
+
+        // Signing out must wait for unsaved text and must not be held up otherwise.
+        LoadText(L"draft");
+        lastSavedText.clear();
+        Require(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == FALSE, "Unsaved text holds back sign-out");
+        lastSavedText = textBuffer;
+        Require(SendMessageW(window, WM_QUERYENDSESSION, 0, 0) == TRUE, "Saved text lets sign-out go on");
+        std::cout << "PASS: sign-out with unsaved text\n";
+
         std::wstring big;
         for (int line = 0; line < 2000; ++line) big += L"The quick brown fox jumps over the lazy dog, again and again, until the line wraps.\n";
         LoadText(big);

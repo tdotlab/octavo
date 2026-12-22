@@ -34,6 +34,7 @@ bool caretAtRowEnd{};
 std::size_t caretAffinityOffset{};
 std::size_t firstVisibleRow{};
 std::size_t topRowOffset{};  // text offset of the first visible row, to survive reflow
+bool caretInView = true;     // whether the last viewport update left the caret's row on screen
 int horizontalOffset{};
 int wheelRemainder{};
 int horizontalWheelRemainder{};
@@ -162,9 +163,31 @@ bool EncodeDocument(std::string& bytes, DWORD& error) {
     return true;
 }
 
-bool WriteDocumentToPath(const std::wstring& path, DWORD& error) {
+// Saving replaces the destination, which would swap a symbolic link for a plain file and
+// leave the file it points at untouched. Save to that file instead.
+bool ResolveLink(std::wstring& path, DWORD& error) {
+    const DWORD attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return true;
+    HANDLE file = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        error = GetLastError();
+        return false;
+    }
+    std::vector<wchar_t> target(32768);
+    const DWORD length = GetFinalPathNameByHandleW(file, target.data(),
+        static_cast<DWORD>(target.size()), FILE_NAME_NORMALIZED);
+    if (length == 0) error = GetLastError();
+    else if (length >= target.size()) error = ERROR_FILENAME_EXCED_RANGE;
+    CloseHandle(file);
+    if (length == 0 || length >= target.size()) return false;
+    path.assign(target.data(), length);
+    return true;
+}
+
+bool WriteDocumentToPath(std::wstring path, DWORD& error) {
     std::string bytes;
-    if (!EncodeDocument(bytes, error)) return false;
+    if (!EncodeDocument(bytes, error) || !ResolveLink(path, error)) return false;
 
     // Finish a sibling temporary file before replacing the destination.
     // Failed writes leave the previous saved file intact.
@@ -320,7 +343,9 @@ void NewDocument(HWND window) {
 }
 
 bool ReadDocumentFromPath(const std::wstring& path, std::wstring& text, DWORD& error) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+    // Share fully, so a log that another program is still writing can be opened.
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (file == INVALID_HANDLE_VALUE) {
         error = GetLastError();
@@ -451,6 +476,19 @@ bool IsLowSurrogate(wchar_t character) {
     return character >= 0xDC00 && character <= 0xDFFF;
 }
 
+// Half of a surrogate pair cannot be written as UTF-8, so one in the document would make
+// every save fail. Text from outside gets U+FFFD in its place.
+std::wstring ReplaceUnpairedSurrogates(std::wstring text) {
+    for (std::size_t index = 0; index < text.size(); ++index) {
+        if (IsHighSurrogate(text[index]) && index + 1 < text.size() && IsLowSurrogate(text[index + 1])) {
+            ++index;
+        } else if (IsHighSurrogate(text[index]) || IsLowSurrogate(text[index])) {
+            text[index] = L'\xFFFD';
+        }
+    }
+    return text;
+}
+
 bool HasSelection() {
     return selectionAnchor != cursorPosition;
 }
@@ -516,6 +554,25 @@ bool CopySelectionToClipboard(HWND window) {
     return copied;
 }
 
+// Line breaks become LF, control characters other than tab are dropped.
+std::wstring CleanPastedText(const std::wstring& clipboardText) {
+    std::wstring pastedText;
+    for (std::size_t index = 0; index < clipboardText.size(); ++index) {
+        const wchar_t character = clipboardText[index];
+        if (character == L'\r') {
+            pastedText += L'\n';
+            if (index + 1 < clipboardText.size() && clipboardText[index + 1] == L'\n') {
+                ++index;
+            }
+        } else if (character == L'\n') {
+            pastedText += L'\n';
+        } else if (character == L'\t' || (character >= L' ' && character != 0x7F)) {
+            pastedText += character;
+        }
+    }
+    return ReplaceUnpairedSurrogates(std::move(pastedText));
+}
+
 bool PasteFromClipboard(HWND window) {
     hasPreferredCaretX = caretAtRowEnd = false;
     if (!OpenClipboard(window)) {
@@ -538,21 +595,7 @@ bool PasteFromClipboard(HWND window) {
     }
     CloseClipboard();
 
-    std::wstring pastedText;
-    for (std::size_t index = 0; index < clipboardText.size(); ++index) {
-        const wchar_t character = clipboardText[index];
-        if (character == L'\r') {
-            pastedText += L'\n';
-            if (index + 1 < clipboardText.size() && clipboardText[index + 1] == L'\n') {
-                ++index;
-            }
-        } else if (character == L'\n') {
-            pastedText += L'\n';
-        } else if (character == L'\t' || (character >= L' ' && character != 0x7F)) {
-            pastedText += character;
-        }
-    }
-
+    const std::wstring pastedText = CleanPastedText(clipboardText);
     if (pastedText.empty()) {
         return false;
     }
@@ -931,8 +974,8 @@ void UpdateViewport(HWND window, bool revealCaret, int rowDelta = 0, int pixelDe
         firstVisibleRow += distance > maxFirstRow - firstVisibleRow ?
             maxFirstRow - firstVisibleRow : distance;
     }
+    const std::size_t caretRow = RowOfOffset(layout, cursorPosition);
     if (revealCaret) {
-        const std::size_t caretRow = RowOfOffset(layout, cursorPosition);
         if (caretRow < firstVisibleRow) {
             firstVisibleRow = caretRow;
         } else if (caretRow - firstVisibleRow >= visibleRows) {
@@ -945,6 +988,7 @@ void UpdateViewport(HWND window, bool revealCaret, int rowDelta = 0, int pixelDe
         }
     }
     topRowOffset = layout.lines[firstVisibleRow].start;
+    caretInView = caretRow >= firstVisibleRow && caretRow - firstVisibleRow < visibleRows;
     if (originalFont != nullptr) {
         SelectObject(deviceContext, originalFont);
     }
@@ -956,8 +1000,10 @@ void UpdateViewport(HWND window, bool revealCaret, int rowDelta = 0, int pixelDe
 }
 
 // After a reflow (resize or wrap toggle) rows are renumbered, so keep the same text at the
-// top of the view by looking up the row that holds the remembered offset.
+// top of the view by looking up the row that holds the remembered offset. The caret is only
+// kept in view if it was in view; otherwise the reader has scrolled away from it.
 void ReflowView(HWND window) {
+    const std::size_t topOffset = topRowOffset;
     HDC deviceContext = GetDC(window);
     if (deviceContext != nullptr) {
         HFONT font = CreateCharacterFont();
@@ -970,7 +1016,11 @@ void ReflowView(HWND window) {
         if (font != nullptr) DeleteObject(font);
         ReleaseDC(window, deviceContext);
     }
-    UpdateViewport(window, true);
+    const std::size_t reflowedRow = firstVisibleRow;
+    UpdateViewport(window, caretInView);
+    // Remember the original offset, not this layout's row start, so that a resize made of
+    // many small steps does not creep upward.
+    if (firstVisibleRow == reflowedRow && topOffset <= textBuffer.size()) topRowOffset = topOffset;
 }
 
 void ToggleWordWrap(HWND window) {
@@ -1490,17 +1540,17 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             findDialog = nullptr;
             SetFocus(window);
         } else if ((request->Flags & FR_FINDNEXT) != 0) {
-            searchTerm = request->lpstrFindWhat;
+            searchTerm = ReplaceUnpairedSurrogates(request->lpstrFindWhat);
             matchCase = (request->Flags & FR_MATCHCASE) != 0;
             FindMatch(window);
         } else if ((request->Flags & FR_REPLACE) != 0) {
-            searchTerm = request->lpstrFindWhat;
-            replacementTerm = request->lpstrReplaceWith;
+            searchTerm = ReplaceUnpairedSurrogates(request->lpstrFindWhat);
+            replacementTerm = ReplaceUnpairedSurrogates(request->lpstrReplaceWith);
             matchCase = (request->Flags & FR_MATCHCASE) != 0;
             ReplaceMatch(window);
         } else if ((request->Flags & FR_REPLACEALL) != 0) {
-            searchTerm = request->lpstrFindWhat;
-            replacementTerm = request->lpstrReplaceWith;
+            searchTerm = ReplaceUnpairedSurrogates(request->lpstrFindWhat);
+            replacementTerm = ReplaceUnpairedSurrogates(request->lpstrReplaceWith);
             matchCase = (request->Flags & FR_MATCHCASE) != 0;
             ReplaceAllMatches(window);
         }
@@ -1533,6 +1583,10 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
             return 0;
         }
         break;
+    case WM_SYSCHAR:
+        // Alt+Z was handled above; passed on, it would beep as an unknown menu letter.
+        if (wParam == 'z' || wParam == 'Z') return 0;
+        break;
     case WM_INITMENUPOPUP: {
         // Gray out Edit commands that would do nothing; File items are unaffected.
         HMENU popup = reinterpret_cast<HMENU>(wParam);
@@ -1549,6 +1603,8 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
         return 0;
     }
     case WM_SIZE:
+        // A minimized window has no width to wrap at; keep the view for when it returns.
+        if (wParam == SIZE_MINIMIZED) return 0;
         ReflowView(window);
         return 0;
 
@@ -1842,6 +1898,16 @@ LRESULT CALLBACK WindowProcedure(HWND window, UINT message, WPARAM wParam, LPARA
     case WM_CLOSE:
         if (ConfirmDocumentChange(window, DocumentChange::Close)) DestroyWindow(window);
         return 0;
+
+    case WM_QUERYENDSESSION:
+        // Signing out or shutting down ends the program without WM_CLOSE. Hold it back while
+        // there is unsaved text; Windows shows the reason and lets the user go back or insist.
+        if (HasUnsavedChanges()) {
+            ShutdownBlockReasonCreate(window, L"This document has unsaved changes.");
+            return FALSE;
+        }
+        ShutdownBlockReasonDestroy(window);
+        return TRUE;
 
     case WM_DESTROY:
         PostQuitMessage(0);
